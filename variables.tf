@@ -31,6 +31,12 @@ variable "endpoint_type" {
   }
 }
 
+variable "disable_execute_api_endpoint" {
+  type        = bool
+  description = "If true, disables the default execute-api endpoint ('https://{api_id}.execute-api.{region}.amazonaws.com') so that clients can reach the REST API only through a custom domain name. The change takes effect after the stage is redeployed."
+  default     = false
+}
+
 variable "binary_media_types" {
   type        = list(string)
   description = "List of binary media types (MIME types) supported by the REST API, such as 'application/octet-stream' or 'image/png'. By default, the REST API supports only UTF-8-encoded text payloads."
