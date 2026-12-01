@@ -6,9 +6,10 @@ locals {
 resource "aws_api_gateway_rest_api" "this" {
   count = var.create ? 1 : 0
 
-  name               = local.api_gw_name
-  description        = local.description
-  binary_media_types = var.binary_media_types
+  name                         = local.api_gw_name
+  description                  = local.description
+  binary_media_types           = var.binary_media_types
+  disable_execute_api_endpoint = var.disable_execute_api_endpoint
 
   dynamic "endpoint_configuration" {
     for_each = var.endpoint_type == null ? [] : [var.endpoint_type]

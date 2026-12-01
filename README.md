@@ -1,12 +1,35 @@
 # tfmodule-aws-api-gateway
 
-RESTFul 메서드 및 서비스 통합을 위한 AWS API Gateway REST API 리소스를 프로비저닝 합니다.
+Terraform module that provisions an AWS API Gateway **REST API** with its resources, methods, backend integrations, stage deployment, and custom domain.
 
-루트 모듈이 REST API 본체를 생성하고, 서브모듈(`resource`, `method`, `stage`, `domain`)을 조합하여
-리소스 계층 → 메서드/통합 → 스테이지 배포 → 커스텀 도메인 연결까지 구성 합니다.
-각 서브모듈은 상위 모듈의 `ids` 출력(`{ rest_api_id, resource_id }`)을 `parent_ids` 입력으로 받아 체이닝 됩니다.
+한국어 문서: [README-ko.md](README-ko.md)
+
+## Overview
+
+The root module creates the REST API itself. Four submodules (`resource`, `method`, `stage`, `domain`) are combined on top of it to build an API in this order:
+
+REST API → resource (path) hierarchy → method / integration → stage deployment → custom domain
+
+The modules are chained through one object, `ids = { rest_api_id, resource_id }`. The root module and every `resource` module export it as the `ids` output, and child `resource` / `method` modules receive it as the `parent_ids` input.
+
+Naming and tagging follow the `context` object produced by [tfmodule-context](https://github.com/oniops/tfmodule-context). Resource names are built from `context.name_prefix` (for example, the REST API is named `{name_prefix}-{api_name}-api`), and `context.tags` is applied to every taggable resource.
+
+## Features
+
+- **REST API** (root module): endpoint type (`EDGE`, `REGIONAL`, `PRIVATE`), binary media types, and an option to disable the default `execute-api` endpoint.
+- **Account-level CloudWatch logging** (root module, `create_api_account`): creates the IAM role `{project}APIGatewayLoggingRole` and registers it with `aws_api_gateway_account`.
+- **Path hierarchy** (`resource`): one path segment per module instance, including greedy paths such as `{proxy+}`.
+- **Methods and integrations** (`method`): `HTTP`, `HTTP_PROXY`, `AWS`, `AWS_PROXY`, and `MOCK` integrations, VPC Link private integrations, method / integration responses, and CORS preflight (`MOCK` + `OPTIONS`).
+- **Stage deployment** (`stage`): hash-triggered redeployment, access logs, per-method settings (logging, metrics, caching, throttling), canary settings, X-Ray tracing, cache cluster, and WAFv2 Web ACL association.
+- **Custom domain** (`domain`): `REGIONAL` or `EDGE` domain name with ACM certificate lookup and a Route53 alias record.
 
 ## Usage
+
+Terraform `>= 1.5.7` and AWS provider `>= 6.0.0` are required by the root module and all submodules (see [Requirements](#requirements)).
+
+Modules are referenced by git tag (`?ref=v1.x.x`). Submodules are addressed by appending `//<submodule>` to the source.
+
+The example below exposes an HTTP backend behind a VPC Link as `/{proxy+}` and deploys it to a stage. `data.aws_lb.openapi` and `data.aws_api_gateway_vpc_link.this` are assumed to be defined by the consuming project.
 
 ```hcl
 
@@ -39,10 +62,10 @@ locals {
 }
 
 # ROOT
-# create_api_account 는 계정·리전당 하나만 존재하는 전역 설정입니다.
-# 스테이지에서 logging_level / metrics_enabled 를 사용하려면 같은 계정의 API 모듈 인스턴스 중 하나에서만 true 로 설정 합니다.
+# create_api_account is a global setting that exists once per AWS account and region.
+# To use logging_level / metrics_enabled on a stage, set it to true in only one API module instance of the account.
 module "api" {
-  source             = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.2.3"
+  source             = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.3.0"
   context            = module.ctx.context
   api_name           = var.api_name
   create_api_account = false
@@ -50,14 +73,14 @@ module "api" {
 
 # /{proxy+}
 module "proxy" {
-  source     = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.2.3//resource"
+  source     = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.3.0//resource"
   parent_ids = module.api.ids
   path_part  = "{proxy+}"
 }
 
 # /{proxy+}ANY
 module "proxyAny" {
-  source             = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.2.3//method"
+  source             = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.3.0//method"
   parent_ids         = module.proxy.ids
   http_method        = "ANY"
   type               = "HTTP_PROXY"
@@ -79,7 +102,7 @@ module "proxyAny" {
 
 # deploy to stage
 module "stage" {
-  source             = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.2.3//stage"
+  source             = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.3.0//stage"
   name               = local.deployed_stage
   api_name           = var.api_name
   context            = module.ctx.context
@@ -111,81 +134,57 @@ resource "aws_apigatewayv2_api_mapping" "this" {
 
 ```
 
-
-### domain
-API Gateway 애플리케이션의 Endpoint 는 REGIONAL, EDGE, PRIVATE 을 대상으로 구성할 수 있으며, REGIONAL, EDGE 는 public 도메인에 연결 할 수 있습니다.  
-- `REGIONAL` 은 Region 내의 Client 를 위한 Endpoint 로 Region ACM 인증서가 필요
-- `EDGE` 는 글로벌과 연결되는 Client 를 위한 Endpoint 로 CloudFront 와 연결되므로 반드시 'us-east-1' 리전에 구성된 ACM 인증서가 필요     
-
-전체 도메인 이름은 `<public_domain_prefix>.<domain>` 으로 조합되며, `domain` 미지정 시 `context.domain` 을 사용 합니다.
-ACM 인증서는 기본 도메인(`domain`) 이름으로 발급 완료(ISSUED) 상태의 최신 인증서를 조회하므로, 해당 인증서가 `<public_domain_prefix>.<domain>` 을 포함(예: `*.<domain>` 와일드카드)하고 있어야 합니다.
-`exists_public_hosting_zone = true`(기본값) 인 경우 도메인의 public Route53 호스팅 존을 조회하여 alias A 레코드를 생성 합니다. DNS 를 모듈 밖에서 관리하면 `false` 로 설정하고 `gateway_domain_name` 출력을 레코드 대상으로 사용 합니다.
-
-```hcl
-
-# api.mycompany.com → API Gateway REGIONAL 커스텀 도메인
-module "domain" {
-  source               = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.2.3//domain"
-  context              = module.ctx.context
-  public_domain_prefix = "api"
-  endpoint_type        = "REGIONAL"
-}
-
-```
-
-- [api-gateway-api-endpoint-types](https://docs.aws.amazon.com/ko_kr/apigateway/latest/developerguide/api-gateway-api-endpoint-types.html)
-
-<br>
+The `domain` submodule creates the custom domain name only. Mapping an API stage to that domain is done outside the module, as with `aws_apigatewayv2_api_mapping` above.
 
 ### resource
-API 리소스를 구성 합니다. 
-RESTFul 리소스는 Hierarchy 구조를 가지므로, `parent_ids` 속성으로 상위 리소스를 정의 하여야 합니다.
-루트 모듈 또는 상위 `resource` 모듈의 `ids` 출력을 그대로 전달 합니다.
+
+Creates one path segment of the API. REST resources are hierarchical, so each instance needs its parent in `parent_ids`: pass the `ids` output of the root module (for a top-level path) or of the upper `resource` module.
 
 ```hcl
 
 # /v1
 module "v1" {
-  source     = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.2.3//resource"
+  source     = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.3.0//resource"
   parent_ids = module.api.ids
   path_part  = "v1"
 }
 
 # /v1/users
 module "users" {
-  source     = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.2.3//resource"
+  source     = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.3.0//resource"
   parent_ids = module.v1.ids
   path_part  = "users"
 }
 
-# /v1/users/{proxy+} - greedy path 는 `{proxy+}` 형식으로 정의 합니다.
+# /v1/users/{proxy+} - a greedy path is defined in the `{proxy+}` form.
 module "usersProxy" {
-  source     = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.2.3//resource"
+  source     = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.3.0//resource"
   parent_ids = module.users.ids
   path_part  = "{proxy+}"
 }
 
 ```
 
+Inputs and outputs: [resource/HELP.md](resource/HELP.md)
+
 <br>
 
 ### method
-API 리소스 주소를 대상으로 HTTP Method 및 Integration (통합) 방식을 정의 합니다. 
 
-HTTP 메서드를 통합 하기 위한 상위 리소스 `parent_ids` 를 지정 하여야 합니다.
+Attaches an HTTP method and its backend integration to a resource. `parent_ids` identifies the resource the method belongs to.
 
-통합 타입(`type`)은 `HTTP`, `HTTP_PROXY`, `AWS`, `AWS_PROXY`, `MOCK` 을 지원 합니다.
-`authorization` 기본값은 `NONE` 이며, `CUSTOM` 또는 `COGNITO_USER_POOLS` 인 경우 `authorizer_id` 를 지정 합니다.
+The integration `type` is one of `HTTP`, `HTTP_PROXY`, `AWS`, `AWS_PROXY`, or `MOCK`.
 
-- 메서드 응답과 통합 응답은 기본적으로 `200` 상태 코드로 함께 생성 되며, `create_response = false` 로 생성을 건너뛸 수 있습니다. `status_code` 로 상태 코드를 바꾸거나 `response_models`, `response_parameters`, `integration_response_parameters`, `response_templates`, `selection_pattern` 으로 응답 형태를 정의 합니다.
-- 백엔드를 호출하는 HTTP 메서드(`http_method_integration`)는 지정하지 않으면 `http_method` 와 같은 값을 사용 합니다. Lambda 등 AWS 서비스 통합은 `POST` 로만 호출되므로 이 경우 명시 합니다.
-- `type = "MOCK"` 이고 `http_method = "OPTIONS"` 인 조합은 CORS Preflight 용도로 인식하여 백엔드 호출 메서드를 설정하지 않습니다.
+- **Authorization**: `authorization` defaults to `NONE`, which leaves the method open. For endpoints that need authentication, set `AWS_IAM`, `CUSTOM` (with `authorizer_id`), or `COGNITO_USER_POOLS` (with `authorizer_id` and optionally `authorization_scopes`), or require an API key with `api_key_required`.
+- **Responses**: a method response and an integration response are created together with status code `200` by default. Set `create_response = false` to skip them. Use `status_code` to change the status code, and `response_models`, `response_parameters`, `integration_response_parameters`, `response_templates`, and `selection_pattern` to shape the response.
+- **Backend HTTP method**: `http_method_integration` defaults to the value of `http_method`. AWS service integrations such as Lambda can only be invoked with `POST`, so set it explicitly in that case.
+- **CORS preflight**: the combination `type = "MOCK"` and `http_method = "OPTIONS"` is treated as a CORS preflight method, and no backend HTTP method is set for it.
 
 ```hcl
 
-# GET /v1/users → HTTP 백엔드 통합
+# GET /v1/users → HTTP backend integration
 module "usersGet" {
-  source      = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.2.3//method"
+  source      = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.3.0//method"
   parent_ids  = module.users.ids
   http_method = "GET"
   type        = "HTTP"
@@ -196,9 +195,9 @@ module "usersGet" {
   }
 }
 
-# OPTIONS /v1/users → MOCK 통합 (CORS Preflight)
+# OPTIONS /v1/users → MOCK integration (CORS preflight)
 module "usersOptions" {
-  source      = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.2.3//method"
+  source      = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.3.0//method"
   parent_ids  = module.users.ids
   http_method = "OPTIONS"
   type        = "MOCK"
@@ -226,21 +225,24 @@ module "usersOptions" {
 
 ```
 
+Inputs and outputs: [method/HELP.md](method/HELP.md)
+
 <br>
 
 ### stage
-API Gateway 리소스를 Stage 런타임 환경으로 배포 합니다. 
 
-- `redeployment` 값의 SHA1 해시가 변경될 때마다 재배포가 트리거 됩니다. API 를 정의한 파일 내용을 `jsonencode` 로 전달하면 파일 변경 시 자동 재배포 됩니다.
-- `enable_access_logs = true` 인 경우 CloudWatch 로그 그룹(`/apigateway/{name_prefix}-{api_name}-api`)을 생성하고 액세스 로그를 활성화 합니다.
-- `method_settings` 는 기본값이 빈 목록이며, 지정한 항목만 스테이지에 적용 됩니다. `logging_level`·`metrics_enabled` 는 계정 수준 CloudWatch 역할(루트 모듈 `create_api_account`)이 구성되어 있어야 동작 합니다.
-- `api_name` 은 액세스 로그 그룹 이름을 만드는 데 사용되며, `null` 을 전달하면 스테이지 이름(`name`)으로 대체 됩니다.
-- `web_acl_arn` 을 지정하면 WAF(v2) Web ACL 을 스테이지에 연결 합니다.
+Deploys the API to a stage.
+
+- **Redeployment**: a new deployment is triggered whenever the SHA1 hash of `redeployment` changes. Passing the `jsonencode`-d contents of the files that define the API redeploys it automatically when those files change.
+- **Access logs**: with `enable_access_logs = true`, the module creates the CloudWatch log group `/apigateway/{name_prefix}-{api_name}-api` and enables access logging on the stage. `api_name` is used only for this log group name; when `null` is passed, the stage name (`name`) is used instead.
+- **Method settings**: `method_settings` defaults to an empty list, and only the listed entries are applied to the stage. `logging_level` and `metrics_enabled` work only when the account-level CloudWatch role is configured (`create_api_account` of the root module). An entry that omits `logging_level` is applied with `INFO`.
+- **Request/response body logging**: `data_trace_enabled` writes request and response bodies to CloudWatch. It defaults to `false`; keep it that way in production.
+- **WAF**: setting `web_acl_arn` associates a WAFv2 Web ACL with the stage.
 
 ```hcl
 
 module "stage" {
-  source             = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.2.3//stage"
+  source             = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.3.0//stage"
   context            = module.ctx.context
   name               = "dev"
   api_name           = var.api_name
@@ -265,6 +267,52 @@ module "stage" {
 
 ```
 
+Inputs and outputs: [stage/HELP.md](stage/HELP.md)
+
+<br>
+
+### domain
+
+An API Gateway endpoint can be `REGIONAL`, `EDGE`, or `PRIVATE`. `REGIONAL` and `EDGE` endpoints can be connected to a public domain, and this submodule creates one of the two according to `endpoint_type` (default `REGIONAL`).
+
+- `REGIONAL` serves clients in the same region and needs an ACM certificate in that region.
+- `EDGE` serves geographically distributed clients through CloudFront and therefore needs an ACM certificate issued in `us-east-1`.
+
+The full domain name is built as `<public_domain_prefix>.<domain>`. When `domain` is not set, `context.domain` is used.
+
+The ACM certificate is looked up by the base domain name (`domain`), taking the most recent certificate in `ISSUED` status. That certificate must cover `<public_domain_prefix>.<domain>`, for example as a `*.<domain>` wildcard.
+
+With `exists_public_hosting_zone = true` (default), the module looks up the public Route53 hosted zone of the domain and creates an alias A record. When DNS is managed outside the module, set it to `false` and use the `gateway_domain_name` output as the record target.
+
+Unlike the other modules, `domain` has no `create` variable.
+
+```hcl
+
+# api.mycompany.com → API Gateway REGIONAL custom domain
+module "domain" {
+  source               = "git::https://github.com/oniops/tfmodule-aws-api-gateway.git?ref=v1.3.0//domain"
+  context              = module.ctx.context
+  public_domain_prefix = "api"
+  endpoint_type        = "REGIONAL"
+}
+
+```
+
+- [API endpoint types for REST APIs in API Gateway](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-api-endpoint-types.html)
+
+Inputs and outputs: [domain/HELP.md](domain/HELP.md)
+
+## Module structure
+
+| Path | Role | Chaining input |
+| ---- | ---- | -------------- |
+| `(root)` | REST API, optional account-level CloudWatch logging role, `ids` output | `context` |
+| `resource/` | One path segment of the API | `parent_ids` |
+| `method/` | Method, integration, method / integration responses | `parent_ids` |
+| `stage/` | Deployment, stage, method settings, access log group, WAF association | `rest_api_id`, `context` |
+| `domain/` | Custom domain name, ACM certificate lookup, Route53 alias record | `context` |
+
+The `context` type differs between modules. The root module declares it as an object with fixed fields (see [Inputs](#inputs)), while `stage` and `domain` accept `any`. `domain` reads `context.domain`, which is not part of the root object.
 
 ## Requirements
 
@@ -304,6 +352,7 @@ No modules.
 | <a name="input_create"></a> [create](#input\_create) | If true, creates the API Gateway REST API. Set to false to skip resource creation while keeping the module wired in. | `bool` | `true` | no |
 | <a name="input_create_api_account"></a> [create\_api\_account](#input\_create\_api\_account) | If true, creates an IAM role for pushing logs to CloudWatch and registers it on the account-level API Gateway settings (aws\_api\_gateway\_account). This setting is global per AWS account and region, so enable it in only one module instance. | `bool` | `false` | no |
 | <a name="input_description"></a> [description](#input\_description) | The description of the API Gateway REST API. If not set, defaults to '{full API name} RestAPI Gateway'. | `string` | `null` | no |
+| <a name="input_disable_execute_api_endpoint"></a> [disable\_execute\_api\_endpoint](#input\_disable\_execute\_api\_endpoint) | If true, disables the default execute-api endpoint ('https://{api\_id}.execute-api.{region}.amazonaws.com') so that clients can reach the REST API only through a custom domain name. The change takes effect after the stage is redeployed. | `bool` | `false` | no |
 | <a name="input_endpoint_type"></a> [endpoint\_type](#input\_endpoint\_type) | Endpoint type of the REST API, one of EDGE, REGIONAL or PRIVATE. If not set, the endpoint\_configuration block is omitted and AWS defaults to EDGE. | `string` | `null` | no |
 
 ## Outputs
@@ -315,4 +364,3 @@ No modules.
 | <a name="output_ids"></a> [ids](#output\_ids) | Object containing rest\_api\_id and the root resource\_id. Pass this as 'parent\_ids' to the resource and method submodules to chain the API hierarchy. |
 | <a name="output_resource_id"></a> [resource\_id](#output\_resource\_id) | The resource ID of the REST API's root resource ('/'). Returns an empty string if the REST API is not created. |
 | <a name="output_rest_api_id"></a> [rest\_api\_id](#output\_rest\_api\_id) | The ID of the REST API. Returns an empty string if the REST API is not created. |
-
